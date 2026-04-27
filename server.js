@@ -1,27 +1,25 @@
 'use strict';
 require('dotenv').config();
 
-const express = require('express');
-const cors    = require('cors');
-const jwt     = require('jsonwebtoken');
-const bcrypt  = require('bcryptjs');
-const fs      = require('fs');
-const path    = require('path');
+const express  = require('express');
+const cors     = require('cors');
+const jwt      = require('jsonwebtoken');
+const bcrypt   = require('bcryptjs');
+const mongoose = require('mongoose');
 
 const app = express();
 
 /* ── Config ──────────────────────────────────────────────── */
-const PORT        = process.env.PORT        || 3000;
-const JWT_SECRET  = process.env.JWT_SECRET  || 'maac-change-me-in-production';
-const SITE_PASS   = process.env.SITE_PASSWORD  || 'maac2025';
-const ADMIN_PASS  = process.env.ADMIN_PASSWORD || 'maacadmin2025';
-const DATA_PATH   = process.env.DATA_PATH   || path.join(__dirname, 'data');
+const PORT       = process.env.PORT           || 3000;
+const JWT_SECRET = process.env.JWT_SECRET     || 'maac-change-me-in-production';
+const SITE_PASS  = process.env.SITE_PASSWORD  || 'maac2025';
+const ADMIN_PASS = process.env.ADMIN_PASSWORD || 'maacadmin2025';
+const MONGO_URI  = process.env.MONGODB_URI    || '';
 
 const allowedOrigins = (process.env.ALLOWED_ORIGIN || '*').split(',').map(s => s.trim());
 
 /* ── Middleware ───────────────────────────────────────────── */
-app.use(express.json({ limit: '10mb' })); // 10MB to allow base64 photos
-
+app.use(express.json({ limit: '10mb' }));
 app.use(cors({
   origin: (origin, cb) => {
     if (allowedOrigins.includes('*') || !origin || allowedOrigins.includes(origin)) {
@@ -33,73 +31,38 @@ app.use(cors({
   credentials: true
 }));
 
-/* ── Helpers ─────────────────────────────────────────────── */
-
-// Password check – supports bcrypt hashes and plaintext
-async function checkPass(input, stored) {
-  if (!input || !stored) return false;
-  if (stored.startsWith('$2b$') || stored.startsWith('$2a$')) {
-    return bcrypt.compare(input, stored);
-  }
-  return input === stored;
+/* ── MongoDB ─────────────────────────────────────────────── */
+if (MONGO_URI) {
+  mongoose.connect(MONGO_URI)
+    .then(() => console.log('✓ MongoDB connected'))
+    .catch(err => console.error('✗ MongoDB error:', err.message));
+} else {
+  console.warn('⚠  MONGODB_URI not set — set it in environment variables');
 }
 
-// JSON file read/write with fallback
-function readJSON(filename, fallback = null) {
-  try {
-    const p = path.join(DATA_PATH, filename);
-    return JSON.parse(fs.readFileSync(p, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
+/* ── Models ──────────────────────────────────────────────── */
 
-function writeJSON(filename, data) {
-  try {
-    fs.mkdirSync(DATA_PATH, { recursive: true });
-    fs.writeFileSync(
-      path.join(DATA_PATH, filename),
-      JSON.stringify(data, null, 2),
-      'utf8'
-    );
-    return true;
-  } catch (err) {
-    console.error(`[writeJSON] ${filename}:`, err.message);
-    return false;
-  }
-}
+// Team – single document (upsert pattern)
+const Team = mongoose.model('Team', new mongoose.Schema({
+  featured: mongoose.Schema.Types.Mixed,
+  brokers:  [mongoose.Schema.Types.Mixed]
+}, { timestamps: true }));
 
-/* ── Auth middleware ─────────────────────────────────────── */
-function requireAuth(req, res, next) {
-  const header = req.headers.authorization || '';
-  if (!header.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'No token provided' });
-  }
-  try {
-    req.user = jwt.verify(header.slice(7), JWT_SECRET);
-    next();
-  } catch (err) {
-    res.status(401).json({ error: 'Token invalid or expired' });
-  }
-}
+// Stats – single document, atomic increments via $inc
+const Stats = mongoose.model('Stats', new mongoose.Schema({
+  total:       { type: Number, default: 0 },
+  pages:       { type: mongoose.Schema.Types.Mixed, default: {} },
+  logins:      { type: Number, default: 0 },
+  adminLogins: { type: Number, default: 0 },
+  lastLogin:   Date,
+  lastVisit:   Date
+}));
 
-function requireAdmin(req, res, next) {
-  requireAuth(req, res, () => {
-    if (req.user?.role !== 'admin') {
-      return res.status(403).json({ error: 'Admin role required' });
-    }
-    next();
-  });
-}
-
-/* ── Dynamic password helper (file overrides env) ───────── */
-function getPasswords() {
-  const saved = readJSON('passwords.json', null);
-  return {
-    site:  saved?.site  || SITE_PASS,
-    admin: saved?.admin || ADMIN_PASS
-  };
-}
+// Passwords – single document, overrides env vars at runtime
+const Passwords = mongoose.model('Passwords', new mongoose.Schema({
+  site:  String,
+  admin: String
+}));
 
 /* ── Default team data ───────────────────────────────────── */
 const DEFAULT_TEAM = {
@@ -122,129 +85,198 @@ const DEFAULT_TEAM = {
   ]
 };
 
+/* ── Helpers ─────────────────────────────────────────────── */
+async function checkPass(input, stored) {
+  if (!input || !stored) return false;
+  if (stored.startsWith('$2b$') || stored.startsWith('$2a$')) {
+    return bcrypt.compare(input, stored);
+  }
+  return input === stored;
+}
+
+async function getPasswords() {
+  try {
+    const saved = await Passwords.findOne();
+    return {
+      site:  saved?.site  || SITE_PASS,
+      admin: saved?.admin || ADMIN_PASS
+    };
+  } catch {
+    return { site: SITE_PASS, admin: ADMIN_PASS };
+  }
+}
+
+/* ── Auth middleware ─────────────────────────────────────── */
+function requireAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  if (!header.startsWith('Bearer ')) return res.status(401).json({ error: 'No token provided' });
+  try {
+    req.user = jwt.verify(header.slice(7), JWT_SECRET);
+    next();
+  } catch {
+    res.status(401).json({ error: 'Token invalid or expired' });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  requireAuth(req, res, () => {
+    if (req.user?.role !== 'admin') return res.status(403).json({ error: 'Admin role required' });
+    next();
+  });
+}
+
 /* ═══════════════════════════════════════════════════════════
    ROUTES
 ═══════════════════════════════════════════════════════════ */
 
 /* ── Health ──────────────────────────────────────────────── */
 app.get('/', (_, res) => res.json({ service: 'MAAC CRM', status: 'ok', ts: Date.now() }));
-app.get('/api/health', (_, res) => res.json({ ok: true, ts: Date.now() }));
+
+app.get('/api/health', (_, res) => res.json({
+  ok: true,
+  ts: Date.now(),
+  db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+}));
 
 /* ── Auth ────────────────────────────────────────────────── */
 
-// Site login → 7-day JWT (for visitors after passing coming-soon gate)
+// Site login → 7-day JWT
 app.post('/api/auth/login', async (req, res) => {
-  const { password } = req.body || {};
-  if (!password) return res.status(400).json({ error: 'Password required' });
+  try {
+    const { password } = req.body || {};
+    if (!password) return res.status(400).json({ error: 'Password required' });
 
-  const ok = await checkPass(password, getPasswords().site);
-  if (!ok) {
-    return res.status(401).json({ error: 'Parolă incorectă' });
+    const ok = await checkPass(password, (await getPasswords()).site);
+    if (!ok) return res.status(401).json({ error: 'Parolă incorectă' });
+
+    await Stats.findOneAndUpdate(
+      {},
+      { $inc: { logins: 1 }, $set: { lastLogin: new Date() } },
+      { upsert: true }
+    );
+
+    const token = jwt.sign({ role: 'user' }, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ ok: true, token });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-
-  // Track login in stats
-  const stats = readJSON('stats.json', { total: 0, pages: {}, logins: 0, lastLogin: null, lastVisit: null });
-  stats.logins    = (stats.logins || 0) + 1;
-  stats.lastLogin = new Date().toISOString();
-  writeJSON('stats.json', stats);
-
-  const token = jwt.sign({ role: 'user' }, JWT_SECRET, { expiresIn: '7d' });
-  res.json({ ok: true, token });
 });
 
-// Admin login → 12-hour JWT (for admin CRM panel)
+// Admin login → 12-hour JWT
 app.post('/api/auth/admin-login', async (req, res) => {
-  const { password } = req.body || {};
-  if (!password) return res.status(400).json({ error: 'Password required' });
+  try {
+    const { password } = req.body || {};
+    if (!password) return res.status(400).json({ error: 'Password required' });
 
-  const ok = await checkPass(password, getPasswords().admin);
-  if (!ok) {
-    return res.status(401).json({ error: 'Parolă admin incorectă' });
+    const ok = await checkPass(password, (await getPasswords()).admin);
+    if (!ok) return res.status(401).json({ error: 'Parolă admin incorectă' });
+
+    await Stats.findOneAndUpdate(
+      {},
+      { $inc: { adminLogins: 1 } },
+      { upsert: true }
+    );
+
+    const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '12h' });
+    res.json({ ok: true, token });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-
-  // Track admin login
-  const stats = readJSON('stats.json', { total: 0, pages: {}, logins: 0, adminLogins: 0, lastLogin: null, lastVisit: null });
-  stats.adminLogins = (stats.adminLogins || 0) + 1;
-  writeJSON('stats.json', stats);
-
-  const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '12h' });
-  res.json({ ok: true, token });
 });
 
-// Verify token (useful for admin panel to check if still logged in)
+// Verify token
 app.get('/api/auth/verify', requireAuth, (req, res) => {
   res.json({ ok: true, role: req.user.role, exp: req.user.exp });
 });
 
-/* ── Team ────────────────────────────────────────────────── */
+// Change password (admin only)
+app.put('/api/auth/passwords', requireAdmin, async (req, res) => {
+  try {
+    const { type, password } = req.body || {};
+    if (!type || !password) return res.status(400).json({ error: 'type and password required' });
+    if (!['site', 'admin'].includes(type)) return res.status(400).json({ error: 'type must be "site" or "admin"' });
+    if (password.length < 6) return res.status(400).json({ error: 'Minimum 6 characters' });
 
-// Public read – echipa.html fetches this
-app.get('/api/team', (req, res) => {
-  const team = readJSON('team.json', DEFAULT_TEAM);
-  // Strip base64 photos from public response to save bandwidth (keep file paths)
-  res.json(team);
+    const hashed = await bcrypt.hash(password, 10);
+    await Passwords.findOneAndUpdate({}, { [type]: hashed }, { upsert: true });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-// Protected write – admin panel saves team data
-app.put('/api/team', requireAdmin, (req, res) => {
-  const data = req.body;
-  if (!data?.featured || !Array.isArray(data?.brokers)) {
-    return res.status(400).json({ error: 'Format invalid: required { featured, brokers[] }' });
+/* ── Team ────────────────────────────────────────────────── */
+
+// Public read
+app.get('/api/team', async (req, res) => {
+  try {
+    const team = await Team.findOne();
+    if (!team) return res.json(DEFAULT_TEAM);
+    res.json({ featured: team.featured, brokers: team.brokers });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  const saved = writeJSON('team.json', data);
-  if (!saved) return res.status(500).json({ error: 'Could not save data' });
-  res.json({ ok: true, updatedAt: new Date().toISOString() });
+});
+
+// Protected write (admin only)
+app.put('/api/team', requireAdmin, async (req, res) => {
+  try {
+    const { featured, brokers } = req.body;
+    if (!featured || !Array.isArray(brokers)) {
+      return res.status(400).json({ error: 'Format invalid: required { featured, brokers[] }' });
+    }
+    await Team.findOneAndUpdate(
+      {},
+      { featured, brokers },
+      { upsert: true, new: true }
+    );
+    res.json({ ok: true, updatedAt: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 /* ── Stats ───────────────────────────────────────────────── */
 
-// Track a page visit (no auth required – called from main.js on each page)
-app.post('/api/stats/visit', (req, res) => {
-  const { page } = req.body || {};
-  if (!page) return res.status(400).json({ error: 'page required' });
+// Track page visit (public)
+app.post('/api/stats/visit', async (req, res) => {
+  try {
+    const { page } = req.body || {};
+    if (!page) return res.status(400).json({ error: 'page required' });
 
-  const stats = readJSON('stats.json', { total: 0, pages: {}, lastVisit: null });
-  stats.total          = (stats.total  || 0) + 1;
-  stats.pages          = stats.pages   || {};
-  stats.pages[page]    = (stats.pages[page] || 0) + 1;
-  stats.lastVisit      = new Date().toISOString();
-
-  writeJSON('stats.json', stats);
-  res.json({ ok: true });
+    await Stats.findOneAndUpdate(
+      {},
+      {
+        $inc: { total: 1, [`pages.${page}`]: 1 },
+        $set: { lastVisit: new Date() }
+      },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Get stats (admin only)
-app.get('/api/stats', requireAdmin, (req, res) => {
-  res.json(readJSON('stats.json', { total: 0, pages: {}, lastVisit: null }));
+app.get('/api/stats', requireAdmin, async (req, res) => {
+  try {
+    const stats = await Stats.findOne();
+    if (!stats) return res.json({ total: 0, pages: {}, logins: 0, adminLogins: 0, lastLogin: null, lastVisit: null });
+    res.json(stats);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // Reset stats (admin only)
-app.delete('/api/stats', requireAdmin, (req, res) => {
-  const saved = writeJSON('stats.json', { total: 0, pages: {}, logins: 0, adminLogins: 0, lastLogin: null, lastVisit: null });
-  if (!saved) return res.status(500).json({ error: 'Could not reset stats' });
-  res.json({ ok: true });
-});
-
-/* ── Passwords ───────────────────────────────────────────── */
-
-// Change site or admin password (admin only)
-app.put('/api/auth/passwords', requireAdmin, async (req, res) => {
-  const { type, password } = req.body || {};
-  if (!type || !password) return res.status(400).json({ error: 'type and password required' });
-  if (!['site', 'admin'].includes(type)) return res.status(400).json({ error: 'type must be site or admin' });
-  if (password.length < 6) return res.status(400).json({ error: 'Password too short (min 6 chars)' });
-
-  // Hash the new password
-  const hashed = await bcrypt.hash(password, 10);
-
-  // Merge with existing saved passwords
-  const current = readJSON('passwords.json', {});
-  current[type] = hashed;
-  const saved = writeJSON('passwords.json', current);
-  if (!saved) return res.status(500).json({ error: 'Could not save password' });
-
-  // If admin password changed → current token stays valid until expiry (that's fine)
-  res.json({ ok: true, message: `${type} password updated` });
+app.delete('/api/stats', requireAdmin, async (req, res) => {
+  try {
+    await Stats.deleteMany({});
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 /* ── 404 ─────────────────────────────────────────────────── */
@@ -259,6 +291,5 @@ app.use((err, req, res, _next) => {
 /* ── Start ───────────────────────────────────────────────── */
 app.listen(PORT, () => {
   console.log(`MAAC CRM running → http://localhost:${PORT}`);
-  console.log(`Data path: ${DATA_PATH}`);
   console.log(`Allowed origins: ${allowedOrigins.join(', ')}`);
 });
